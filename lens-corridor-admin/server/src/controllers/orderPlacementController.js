@@ -309,13 +309,13 @@ const updateOrderPlacementStatus = async (req, res) => {
         message: 'Order placement not found',
       });
     }
-
+ 
     if (nextStatus.toLowerCase() === 'completed' && Number(document.billing?.remainingAmount ?? 0) > 0) {
       return res.status(400).json({
         success: false,
         message: 'Order cannot be completed while purchase payment is pending.',
       });
-    }
+    } 
 
     document.status = nextStatus;
     await document.save();
