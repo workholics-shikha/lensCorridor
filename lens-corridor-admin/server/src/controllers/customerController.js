@@ -4,12 +4,8 @@ const { getAssignedStoreId, isManagerUser, resolveObjectId } = require('../utils
 
 const normalizePhone = (value = '') => String(value).replace(/\D/g, '').slice(-10);
 
-const buildCustomerSummary = (customer, orders) => {
-  const totalSpent = orders.reduce(
-    (sum, order) => sum + Number(order?.billing?.totalPayable ?? 0),
-    0
-  );
-  const lastOrder = orders[0] || null;
+const buildCustomerSummary = (customer, summary) => {
+  const last = summary?.lastOrder || null;
 
   return {
     id: customer._id.toString(),
@@ -26,16 +22,12 @@ const buildCustomerSummary = (customer, orders) => {
     dateOfBirth: customer.dateOfBirth || null,
     createdAt: customer.createdAt,
     updatedAt: customer.updatedAt,
-    orderCount: orders.length,
-    totalSpent,
-    lastOrderDate: lastOrder?.createdAt || null,
-    lastOrderNumber: lastOrder?.orderNumber || '',
-    lastPaymentMode: lastOrder?.billing?.paymentMode || '',
-    lastLensType:
-      lastOrder?.lensSelection?.lensCategory
-      || lastOrder?.lensSelection?.lensType
-      || lastOrder?.lensSelection?.powerType
-      || '',
+    orderCount: summary?.orderCount || 0,
+    totalSpent: summary?.totalSpent || 0,
+    lastOrderDate: last?.createdAt || null,
+    lastOrderNumber: last?.orderNumber || '',
+    lastPaymentMode: last?.paymentMode || '',
+    lastLensType: last?.lensCategory || last?.lensType || last?.powerType || '',
   };
 };
 
@@ -48,27 +40,33 @@ const listCustomers = async (req, res) => {
     const isManager = isManagerUser(req.user);
     const assignedStoreObjectId = resolveObjectId(assignedStoreId);
 
+    // pagination (default 50, max 200)
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const requestedLimit = parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
+      ? Math.min(requestedLimit, 200)
+      : 50;
+
+    const managerOrderFilter = assignedStoreObjectId
+      ? { store_id: assignedStoreObjectId }
+      : { 'meta.store.id': assignedStoreId || '__unassigned__' };
+
     if (search) {
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedPhone = (normalizedSearchPhone || search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       customerFilter.$or = [
-        { name: { $regex: search, $options: 'i' } },
-        { phone: { $regex: normalizedSearchPhone || search, $options: 'i' } },
-        { email: { $regex: search, $options: 'i' } },
+        { name: { $regex: escaped, $options: 'i' } },
+        { phone: { $regex: escapedPhone, $options: 'i' } },
+        { email: { $regex: escaped, $options: 'i' } },
       ];
     }
 
     if (isManager) {
-      const orderFilter = assignedStoreObjectId
-        ? { store_id: assignedStoreObjectId }
-        : { 'meta.store.id': assignedStoreId || '__unassigned__' };
-      const scopedOrders = await AppOrderPlacement.find(orderFilter, 'customer.phone').lean();
-      const scopedPhones = [...new Set(
-        scopedOrders
-          .map((order) => normalizePhone(order?.customer?.phone))
-          .filter(Boolean)
-      )];
+      // distinct() returns only phone strings, no heavy documents
+      const rawPhones = await AppOrderPlacement.distinct('customer.phone', managerOrderFilter);
+      const scopedPhones = [...new Set(rawPhones.map(normalizePhone).filter(Boolean))];
 
       customerFilter.$and = [
-        ...(Array.isArray(customerFilter.$and) ? customerFilter.$and : []),
         {
           $or: [
             assignedStoreObjectId ? { store: assignedStoreObjectId } : { _id: null },
@@ -78,53 +76,73 @@ const listCustomers = async (req, res) => {
       ];
     }
 
-    const customers = await Customer.find(customerFilter).sort({ updatedAt: -1, createdAt: -1 });
+    const [customers, total] = await Promise.all([
+      Customer.find(customerFilter)
+        .sort({ updatedAt: -1, createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Customer.countDocuments(customerFilter),
+    ]);
 
-    const phoneSet = new Set(
-      customers
-        .map((customer) => normalizePhone(customer.phone))
-        .filter(Boolean)
-    );
+    const phones = [...new Set(
+      customers.map((c) => normalizePhone(c.phone)).filter(Boolean)
+    )];
 
-    let relatedOrders = [];
-    if (phoneSet.size > 0) {
-      const relatedOrdersFilter = {
-        'customer.phone': { $in: [...phoneSet] },
-      };
+    const summaryByPhone = new Map();
 
-      if (isManager) {
-        Object.assign(
-          relatedOrdersFilter,
-          assignedStoreObjectId
-            ? { store_id: assignedStoreObjectId }
-            : { 'meta.store.id': assignedStoreId || '__unassigned__' }
-        );
-      }
+    if (phones.length > 0) {
+      const match = { 'customer.phone': { $in: phones } };
+      if (isManager) Object.assign(match, managerOrderFilter);
 
-      relatedOrders = await AppOrderPlacement.find(relatedOrdersFilter).sort({ createdAt: -1 });
+      const summaries = await AppOrderPlacement.aggregate([
+        { $match: match },
+        {
+          $project: {
+            phone: '$customer.phone',
+            createdAt: 1,
+            orderNumber: 1,
+            totalPayable: { $ifNull: ['$billing.totalPayable', 0] },
+            paymentMode: '$billing.paymentMode',
+            lensCategory: '$lensSelection.lensCategory',
+            lensType: '$lensSelection.lensType',
+            powerType: '$lensSelection.powerType',
+          },
+        },
+        { $sort: { createdAt: -1 } },
+        {
+          $group: {
+            _id: '$phone',
+            orderCount: { $sum: 1 },
+            totalSpent: { $sum: '$totalPayable' },
+            lastOrder: {
+              $first: {
+                createdAt: '$createdAt',
+                orderNumber: '$orderNumber',
+                paymentMode: '$paymentMode',
+                lensCategory: '$lensCategory',
+                lensType: '$lensType',
+                powerType: '$powerType',
+              },
+            },
+          },
+        },
+      ]).allowDiskUse(true);
+
+      summaries.forEach((s) => summaryByPhone.set(normalizePhone(s._id), s));
     }
 
-    const ordersByPhone = relatedOrders.reduce((map, order) => {
-      const phone = normalizePhone(order?.customer?.phone);
-      if (!phone) {
-        return map;
-      }
-
-      if (!map.has(phone)) {
-        map.set(phone, []);
-      }
-
-      map.get(phone).push(order);
-      return map;
-    }, new Map());
-
     const items = customers.map((customer) => (
-      buildCustomerSummary(customer, ordersByPhone.get(normalizePhone(customer.phone)) || [])
+      buildCustomerSummary(customer, summaryByPhone.get(normalizePhone(customer.phone)))
     ));
 
     res.json({
       success: true,
       count: items.length,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1,
       data: items,
     });
   } catch (error) {
